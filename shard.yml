@@ -1,0 +1,9 @@
+name: lua
+version: 0.0.1
+crystal: ">= 1.10.0"
+
+description: |
+  A pure Crystal implementation of the Lua 5.4 subset that Redis-style
+  EVAL scripting needs: sandboxed, interruptible and memory-budgeted.
+
+license: MIT
