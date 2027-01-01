@@ -51,7 +51,7 @@ module Lua
   # Crystal's GC, which this counter cannot see, so it only ever grows.
   class Budget
     property used : Int64 = 0_i64
-    getter limit : Int64
+    property limit : Int64
 
     # For tables that belong to no VM (the shared library tables).
     UNLIMITED = new(Int64::MAX)
