@@ -6,4 +6,7 @@ description: |
   A pure Crystal implementation of the Lua 5.4 subset that Redis-style
   EVAL scripting needs: sandboxed, interruptible and memory-budgeted.
 
+authors:
+  - Dr.Nitrovic
+
 license: MIT
