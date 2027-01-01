@@ -154,8 +154,19 @@ module Lua
   end
 
   # Runs compiled Lua. One VM is one sandbox: its own globals, memory budget and
-  # clock. Create one per script execution; prototypes can be shared between VMs.
+  # clock. Use one per script execution: either a new one, or a pooled one that
+  # was prepared once (`save_globals`) and is put back with `reset` before each
+  # execution. Prototypes can be shared between VMs.
   class VM
+    INITIAL_STACK = 256
+    INITIAL_CELLS =  32
+    # `reset` keeps buffers and frames up to these sizes and drops larger ones.
+    KEEP_STACK  = 1024
+    KEEP_CELLS  =  128
+    KEEP_FRAMES =   16
+    RNG_SEED    = StaticArray[0x9E3779B97F4A7C15_u64, 0xBF58476D1CE4E5B9_u64, 0x94D049BB133111EB_u64, 0x2545F4914F6CDD1D_u64]
+    # What an unused frame refers to, so it keeps no script object alive.
+    IDLE             = Closure.new(Lua.compile("", "=idle"), [] of Cell)
     MAX_STACK        = 1_000_000
     MAX_C_DEPTH      =       190
     MAX_CHAIN        =     2_000
@@ -174,7 +185,9 @@ module Lua
     # Metatable shared by all strings (nil when the string library is not loaded).
     property string_meta : Table? = nil
     # State of math.random.
-    property rng_state : StaticArray(UInt64, 4) = StaticArray[0x9E3779B97F4A7C15_u64, 0xBF58476D1CE4E5B9_u64, 0x94D049BB133111EB_u64, 0x2545F4914F6CDD1D_u64]
+    property rng_state : StaticArray(UInt64, 4) = RNG_SEED
+    # The globals `reset` starts every execution from; see `save_globals`.
+    @template : Table? = nil
 
     @stack : Pointer(Value)
     @stack_size : Int32
@@ -198,9 +211,9 @@ module Lua
 
     def initialize(@limits : Limits = Limits.new, stdlib : Bool = true)
       @budget = Budget.new(@limits.memory)
-      @stack_size = 256
+      @stack_size = INITIAL_STACK
       @stack = Pointer(Value).malloc(@stack_size)
-      @cells_size = 32
+      @cells_size = INITIAL_CELLS
       @cells = Pointer(Cell).malloc(@cells_size)
       @budget.charge(@stack_size.to_i64 * STACK_SLOT_BYTES + @cells_size.to_i64 * CELL_SLOT_BYTES)
       now = Time.instant
@@ -215,6 +228,58 @@ module Lua
       now = Time.instant
       @last_yield = now
       @deadline = now + (@limits.time_limit.zero? ? FOREVER : @limits.time_limit)
+    end
+
+    # Keeps the globals as they are now as the state `reset` returns to. Call it
+    # once, after installing everything every execution needs (`Redis.install`,
+    # host functions) and before running a script.
+    def save_globals : Nil
+      template = @globals.copy(Budget::UNLIMITED)
+      # `_G` is the table itself; it is pointed at each copy in `reset`.
+      self_ref = @globals.get_str("_G")
+      template.set_str("_G", template) if self_ref.is_a?(Table) && self_ref.same?(@globals)
+      @template = template
+    end
+
+    # Makes the VM as good as new for the next execution: the globals are those
+    # of `save_globals` again, the memory budget, clock and `math.random` start
+    # over, and nothing of the previous execution stays reachable. Limits changed
+    # in `limits` apply from here. Also valid after an execution was interrupted.
+    def reset : Nil
+      template = @template || raise ArgumentError.new("Lua::VM#reset needs save_globals first")
+      raise ArgumentError.new("Lua::VM#reset called while the VM is running") if @depth > 0 || @c_depth > 0
+      @budget.limit = @limits.memory
+      @budget.used = 0_i64
+      if @stack_size > KEEP_STACK
+        @stack_size = INITIAL_STACK
+        @stack = Pointer(Value).malloc(@stack_size)
+      else
+        @stack.clear(@stack_size)
+      end
+      if @cells_size > KEEP_CELLS
+        @cells_size = INITIAL_CELLS
+        @cells = Pointer(Cell).malloc(@cells_size)
+      else
+        @cells.clear(@cells_size)
+      end
+      @budget.charge(@stack_size.to_i64 * STACK_SLOT_BYTES + @cells_size.to_i64 * CELL_SLOT_BYTES)
+      @frames.truncate(0, KEEP_FRAMES) if @frames.size > KEEP_FRAMES
+      @frames.each do |frame|
+        frame.closure = IDLE
+        frame.varargs = nil
+      end
+      @top = 0
+      @ci_top = 0
+      @fuel = FUEL
+      @lua_caller = true
+      @vararg_live = 0_i64
+      @vararg_peak = 0_i64
+      @rng_state = RNG_SEED
+      # The global table itself is kept and filled from the saved one again.
+      @globals.restore(template, @budget)
+      self_ref = @globals.get_str("_G")
+      @globals.set_str("_G", @globals) if self_ref.is_a?(Table) && self_ref.same?(template)
+      restart_clock
     end
 
     # --- running -------------------------------------------------------------------

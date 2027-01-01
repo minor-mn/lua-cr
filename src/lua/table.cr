@@ -38,6 +38,53 @@ module Lua
       rebuild(nhash) if nhash > 0
     end
 
+    # A writable table with the same entries, in the same order, and the same
+    # metatable, charged to `budget`. Values are not copied: an entry that
+    # refers to this table still refers to this table.
+    def copy(budget : Budget) : Table
+      table = Table.new
+      table.restore(self, budget)
+      table
+    end
+
+    # Makes this table equal to `other` (entries, order, metatable), charging
+    # its size to `budget`. Buffers of the same size are reused, so restoring a
+    # table that did not grow allocates nothing; larger ones are let go.
+    def restore(other : Table, budget : Budget) : Nil
+      @budget = budget
+      size = other.@arr.size
+      capacity = other.@hcap
+      budget.charge(BASE_BYTES + size.to_i64 * SLOT_BYTES + capacity.to_i64 * ENTRY_BYTES)
+      if @acap == size
+        @arr.clear
+      else
+        @arr = Array(Value).new(size)
+        @acap = size
+      end
+      @arr.concat(other.@arr)
+      count = other.@hcount
+      isize = capacity == 0 ? 0 : (other.@imask + 1).to_i32
+      if @hcap != capacity
+        @hk = Pointer(Value).malloc(capacity)
+        @hv = Pointer(Value).malloc(capacity)
+        @hh = Pointer(UInt64).malloc(capacity)
+        @index = Pointer(Int32).malloc(isize)
+        @hcap = capacity
+      elsif @hcount > count
+        (@hk + count).clear(@hcount - count)
+        (@hv + count).clear(@hcount - count)
+      end
+      @hk.copy_from(other.@hk, count)
+      @hv.copy_from(other.@hv, count)
+      @hh.copy_from(other.@hh, count)
+      @index.copy_from(other.@index, isize)
+      @imask = other.@imask
+      @hcount = count
+      @hlive = other.@hlive
+      @hints = other.@hints
+      self.metatable = other.metatable
+    end
+
     def metatable=(table : Table?) : Table?
       @metatable = table
       @plain = table.nil? && !@frozen
